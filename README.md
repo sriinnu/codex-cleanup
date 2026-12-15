@@ -65,10 +65,13 @@ KEEP_DAYS=14 MIN_SIZE=5 ./cleanup.sh
   mid-run can't corrupt a session file.
 - Restores the original atime/mtime after every rewrite — a compacted file
   still looks like it was created when it actually was, not "just now."
-- Bails (leaves the file untouched) if it detects Codex modified the file
-  mid-run, rather than risk discarding a concurrent write.
+- Both rewrite modes check for open files before processing and again
+  before replacement. They skip a file if it is open, changed, or the
+  open-file check fails. An idle writer may still hold the old file open
+  and send later turns to it after a rename. These checks reduce that
+  risk but cannot lock out a writer that opens after the last check.
 - Unparseable lines become `{}` instead of aborting, preserving line counts.
-- No dependencies — stdlib only, runs on macOS system `python3` (3.8+).
+- Uses the macOS system `python3` (3.8+) and `lsof`. No pip packages needed.
 
 ## Real-time hooks — `hooks/`
 
@@ -93,7 +96,7 @@ sed "s|__CODEX_CLEANUP_HOME__|$PWD|g" deployed/hooks.json > ~/.codex/hooks.json
 |---|---|---|
 | `PostToolUse` | `posttooluse_exec_compact.py` | **The actual token-cost fix.** Fires after every tool call. If `exec_command` output is large, archives the full raw text to `tool-output-archive/<session_id>/<call_id>.txt` and substitutes a head-tail-truncated version into the *recorded* transcript — so the bloat never gets resent on a future turn in the first place. |
 | `PreCompact` | `precompact_warn.py` | Fires the instant Codex decides a thread needs compacting. Cross-checks `~/.codex/goals_1.sqlite`; if the thread's already over 20M tokens or 3 days old, surfaces a warning right inside the live session plus a macOS notification — the notification throttled to once per thread per 12h (a runaway thread compacts often), the in-session warning every time. |
-| `PostCompact` | `postcompact_compact.py` | Hooks are blocking, so Codex is genuinely idle on the transcript during this hook — a real, race-free window. Runs the same targeted compaction immediately, instead of waiting for the next scheduled pass. |
+| `PostCompact` | `postcompact_compact.py` | Tries targeted compaction. If Codex still has the transcript open, the hook leaves it for a later scheduled pass. |
 
 **Tuning note:** Codex has its own native exec-output truncation ceiling
 (~1,000–2,000 raw chars, confirmed empirically — 1,000 chars passed through

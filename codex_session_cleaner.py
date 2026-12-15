@@ -36,6 +36,8 @@ import argparse
 import json
 import os
 import re
+import stat
+import subprocess
 import sys
 import tempfile
 from collections import defaultdict
@@ -210,6 +212,32 @@ def blank(obj):
     return obj
 
 
+def rewrite_blocker(path, original):
+    """Replacing an idle writer's inode sends later appends to an unlinked file."""
+    if not stat.S_ISREG(original.st_mode):
+        return "not a regular file, skipped"
+    try:
+        # lsof exits 1 with no output when no process has this file open.
+        result = subprocess.run(
+            ["lsof", "-nP", "-Fp", "--", os.path.abspath(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"},
+        )
+        current = os.lstat(path)
+    except (OSError, subprocess.TimeoutExpired):
+        return "could not check open files, skipped"
+    if (not os.path.samestat(original, current)
+            or original.st_size != current.st_size
+            or original.st_mtime_ns != current.st_mtime_ns
+            or original.st_ctime_ns != current.st_ctime_ns):
+        return "file changed during processing, skipped"
+    if result.stdout:
+        return "file is open, skipped"
+    if result.returncode != 1 or result.stderr:
+        return "could not check open files, skipped"
+    return None
+
+
 def clean_file(path: str) -> tuple:
     """Blank one file atomically (write temp sibling, then replace).
 
@@ -222,8 +250,11 @@ def clean_file(path: str) -> tuple:
     skip_reason is None on a normal clean; if it's set, the file was left
     completely untouched and before == after.
     """
-    before = os.path.getsize(path)
-    orig_stat = os.stat(path)
+    orig_stat = os.lstat(path)
+    before = orig_stat.st_size
+    reason = rewrite_blocker(path, orig_stat)
+    if reason:
+        return before, before, 0, reason
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
     bad = 0
     try:
@@ -239,17 +270,10 @@ def clean_file(path: str) -> tuple:
                     bad += 1
                     out.write("{}\n")  # unparseable line -> keep line count anyway
 
-        # Guard against a concurrent writer: if the file's size or mtime
-        # changed since we started reading it (e.g. Codex resumed and
-        # appended to this exact session mid-cleanup), our tmp content was
-        # built from a stale read. Blindly replacing now would silently
-        # discard whatever got written in the meantime. Bail instead —
-        # leave the original untouched, let a future run pick it up.
-        current_stat = os.stat(path)
-        if (current_stat.st_mtime != orig_stat.st_mtime or
-                current_stat.st_size != orig_stat.st_size):
+        reason = rewrite_blocker(path, orig_stat)
+        if reason:
             os.unlink(tmp)
-            return before, before, bad, "file changed during processing, skipped"
+            return before, before, bad, reason
 
         os.replace(tmp, path)
     except BaseException:
@@ -429,9 +453,12 @@ def compact_file(path: str) -> tuple:
 
     Returns (before_bytes, after_bytes, dropped_lines, edited_lines, skip_reason).
     """
+    orig_stat = os.lstat(path)
+    before = orig_stat.st_size
+    reason = rewrite_blocker(path, orig_stat)
+    if reason:
+        return before, before, 0, 0, reason
     total_compacted = _count_compacted(path)
-    before = os.path.getsize(path)
-    orig_stat = os.stat(path)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
     call_names = {}
     session_state = {"seen_base_instructions": False, "compacted_seen": 0,
@@ -448,13 +475,10 @@ def compact_file(path: str) -> tuple:
                     edited += 1
                 out.write(new_line if new_line.endswith("\n") else new_line + "\n")
 
-        # Same concurrent-writer guard as clean_file: bail rather than
-        # silently discard anything Codex appended mid-run.
-        current_stat = os.stat(path)
-        if (current_stat.st_mtime != orig_stat.st_mtime or
-                current_stat.st_size != orig_stat.st_size):
+        reason = rewrite_blocker(path, orig_stat)
+        if reason:
             os.unlink(tmp)
-            return before, before, 0, 0, "file changed during processing, skipped"
+            return before, before, 0, 0, reason
 
         os.replace(tmp, path)
     except BaseException:
